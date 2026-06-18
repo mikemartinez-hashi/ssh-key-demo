@@ -1,0 +1,54 @@
+# =============================================================================
+# .gitignore — Vault SSH CA Demo
+# Excludes all secrets, state files, generated keys, and certificates.
+# NEVER commit any of the files listed below.
+# =============================================================================
+
+# ── Terraform State ───────────────────────────────────────────────────────────
+# tfstate contains sensitive values including the demo Vault token and private key
+terraform.tfstate
+terraform.tfstate.backup
+terraform.tfstate.*.backup
+*.tfplan
+
+# ── Terraform Variables ───────────────────────────────────────────────────────
+# operator_ip and other site-specific values go in terraform.tfvars
+*.tfvars
+*.tfvars.json
+
+# ── Terraform Internals ───────────────────────────────────────────────────────
+# NOTE: .terraform.lock.hcl is intentionally NOT gitignored.
+# Commit it so HCP TF and all collaborators use the same provider versions.
+.terraform/
+
+# ── SSH Keys and Certificates ─────────────────────────────────────────────────
+*.pem
+*-cert.pub
+demo_key
+demo_key.pub
+*.rsa
+*.ed25519
+
+# ── Vault Credentials ─────────────────────────────────────────────────────────
+.vault-token
+vault_token.txt
+
+# ── Audit Logs ────────────────────────────────────────────────────────────────
+*.log
+audit.log
+
+# ── macOS Junk ────────────────────────────────────────────────────────────────
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# ── Editor Artifacts ──────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# ── Environment Files ─────────────────────────────────────────────────────────
+.env
+.env.*
