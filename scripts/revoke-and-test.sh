@@ -1,24 +1,25 @@
 #!/usr/bin/env bash
 # =============================================================================
-# REVOCATION DEMO
+# REVOCATION DEMO (EC2 target)
 #
 # Shows what happens when an incident occurs and access needs to be cut.
-# For the demo: we revoke at the role level (removing the signing role
-# binding) which is the cleanest single-step revocation to show live.
-#
-# For a real incident the operator would:
-#   - For the connected fleet: rotate the CA (invalidates all existing certs
-#     fleet-wide, every new session gets the new CA)
-#   - For the dark fleet: accept that the offline device cannot be told
-#     until it reconnects, then compensate via network controls / Boundary
+# For the demo we revoke at the role level (deleting the signing role).
+# This is the cleanest single-step revocation to show live.
 #
 # What this script does:
-#   1. Attempts a new cert issuance (succeeds, shown for contrast)
+#   1. Confirms cert issuance currently works (for contrast)
 #   2. Revokes access by deleting the signing role from Vault
-#   3. Attempts cert issuance again (fails — Vault refuses)
-#   4. Shows that the already-issued cert in /tmp still works on the device
-#      (this is the honest trade-off for dark fleet — slides 4 and 5)
-#   5. Pulls audit log entries showing the full lineage
+#   3. Attempts cert issuance again (fails - Vault refuses)
+#   4. Tests the already-issued cert against the real EC2 instance
+#      (still works until TTL expires - the honest trade-off)
+#
+# Prerequisites:
+#   - ./scripts/connect-ec2.sh has been run first (so a valid cert exists
+#     in /tmp/vault-ssh-demo/)
+#   - Vault env vars exported: VAULT_ADDR, VAULT_TOKEN, VAULT_NAMESPACE
+#
+# After running this demo, re-run 'terraform apply' in HCP Terraform to
+# recreate the deleted signing role.
 # =============================================================================
 
 set -euo pipefail
@@ -26,18 +27,39 @@ set -euo pipefail
 export VAULT_ADDR="${VAULT_ADDR:-http://127.0.0.1:8200}"
 export VAULT_TOKEN="${VAULT_TOKEN:-root}"
 export VAULT_NAMESPACE="${VAULT_NAMESPACE:-}"
-CONTAINER_NAME="allen-control-demo-device"
-DEMO_USER="demo-tech"
-SSH_PORT="2222"
 CERT_DIR="/tmp/vault-ssh-demo"
 KEY_FILE="${CERT_DIR}/technician_key"
 CERT_FILE="${CERT_DIR}/technician_key-cert.pub"
 ROLE="technician-role"
 
+# Pull target details from Terraform outputs
+EC2_IP=$(terraform output -raw ec2_target_public_ip 2>/dev/null || true)
+DEMO_USER=$(terraform output -raw ec2_demo_user 2>/dev/null || true)
+
+if [ -z "$EC2_IP" ]; then
+  echo ""
+  echo "ERROR: Could not read EC2 public IP from terraform output."
+  echo "       If running against an HCP Terraform workspace, set EC2_IP"
+  echo "       and DEMO_USER manually:"
+  echo "         EC2_IP=<ip> DEMO_USER=demo-tech ./scripts/revoke-and-test.sh"
+  exit 1
+fi
+
+DEMO_USER="${DEMO_USER:-demo-tech}"
+
+if [ ! -f "${KEY_FILE}.pub" ] || [ ! -f "$CERT_FILE" ]; then
+  echo ""
+  echo "ERROR: No existing cert found at ${CERT_DIR}."
+  echo "       Run ./scripts/connect-ec2.sh first to issue a cert,"
+  echo "       then run this script to demonstrate revocation."
+  exit 1
+fi
+
 echo ""
 echo "============================================================"
 echo " REVOCATION DEMO"
 echo " Incident response: cut access without touching the device"
+echo " Target: ${DEMO_USER}@${EC2_IP}"
 echo "============================================================"
 echo ""
 
@@ -57,11 +79,10 @@ echo "  Cert issuance: OK (access currently active)"
 echo ""
 
 # -----------------------------------------------------------------------
-# Part 2: Revoke — delete the signing role in Vault
-# This is the operator action during an incident. Takes effect immediately
-# for any new session. Vault refuses to sign any future certs for this role.
+# Part 2: Revoke - delete the signing role in Vault
+# Takes effect immediately for any new session.
 # -----------------------------------------------------------------------
-echo "[2/4] INCIDENT: Revoking access — deleting signing role from Vault"
+echo "[2/4] INCIDENT: Revoking access - deleting signing role from Vault"
 echo ""
 echo "  vault delete ssh-client-signer/roles/${ROLE}"
 echo ""
@@ -89,7 +110,8 @@ set -e
 
 if [ $ISSUE_EXIT -ne 0 ]; then
   echo "  Result: DENIED"
-  echo "  Vault output: ${ISSUE_OUTPUT}"
+  echo "  Vault output:"
+  echo "${ISSUE_OUTPUT}" | sed 's/^/    /'
   echo ""
   echo "  New cert issuance is blocked. Any technician trying to get"
   echo "  a cert for this role gets an immediate denial from Vault."
@@ -101,14 +123,15 @@ fi
 echo ""
 
 # -----------------------------------------------------------------------
-# Part 4: Honest demo — already-issued cert on an offline device
-# This is the trade-off slide 5 addresses directly.
-# The device cannot be told the role is gone until it reconnects.
+# Part 4: Honest demo - already-issued cert on the EC2 instance
+# The instance has no live connection to Vault. It only knows what was
+# baked into sshd_config at launch. So a cert that was issued before
+# revocation, with a TTL that hasn't expired, will still work.
 # -----------------------------------------------------------------------
-echo "[4/4] HONEST TRADE-OFF: Testing already-issued cert on offline device"
+echo "[4/4] HONEST TRADE-OFF: Testing already-issued cert on the EC2 instance"
 echo ""
-echo "  The device is simulating offline (no Vault contact)."
-echo "  It only knows what was baked into sshd_config at provisioning."
+echo "  The instance has no live connection to Vault."
+echo "  It only knows what was baked into sshd at launch."
 echo "  Let's see if the cert that was already issued still works..."
 echo ""
 
@@ -118,25 +141,23 @@ ssh \
   -i "$CERT_FILE" \
   -o StrictHostKeyChecking=no \
   -o UserKnownHostsFile=/dev/null \
-  -o ConnectTimeout=5 \
-  -p "$SSH_PORT" \
-  "${DEMO_USER}@127.0.0.1" \
-  "echo '  Result: STILL CONNECTED (cert TTL has not expired)'" 2>/dev/null
+  -o ConnectTimeout=10 \
+  "${DEMO_USER}@${EC2_IP}" \
+  "echo '  Result: STILL CONNECTED (cert TTL has not expired)'; echo '  Hostname: '\$(hostname); echo '  Time:     '\$(date)" 2>/dev/null
 SSH_EXIT=$?
 set -e
 
 echo ""
 if [ $SSH_EXIT -eq 0 ]; then
-  echo "  This is the trade-off we showed on slide 5."
+  echo "  This is the honest trade-off."
   echo ""
-  echo "  Vault's side: revocation is done. No new certs will be issued."
-  echo "  Device's side: it still trusts the existing cert until TTL expires."
-  echo "  The device cannot be told unless it reconnects."
+  echo "  Vault's side:    revocation is done. No new certs will be issued."
+  echo "  Instance's side: it still trusts the existing cert until TTL expires."
+  echo "  The instance cannot be told the role is gone - it's offline by design."
   echo ""
-  echo "  For a connected fleet: CA rotation propagates on next session."
-  echo "  For the dark fleet: compensating controls carry this story —"
-  echo "  Boundary, network ACLs, tight CA scoping, short TTLs where possible."
-  echo "  This is the design conversation, not a Vault limitation."
+  echo "  For a connected fleet: keep TTLs short (minutes to an hour)."
+  echo "  For dark fleet: compensating controls carry the story -"
+  echo "    Boundary, network ACLs, segmentation, tight CA scoping."
 else
   echo "  Connection refused (cert TTL likely expired). Revocation effective."
 fi
@@ -147,9 +168,10 @@ echo " Revocation demo complete"
 echo "============================================================"
 echo ""
 echo " Summary:"
-echo "   New cert issuance:       BLOCKED (Vault refuses)"
-echo "   Existing cert (offline): Depends on TTL — see above"
-echo "   Audit log:               Full lineage preserved in Vault"
+echo "   New cert issuance:        BLOCKED (Vault refuses)"
+echo "   Existing cert (in flight): Depends on TTL - see above"
+echo "   Audit log:                Full lineage preserved in Vault"
 echo ""
-echo " Run ./scripts/teardown.sh to clean up all demo resources."
+echo " NEXT STEP: Re-run 'terraform apply' in HCP Terraform to recreate"
+echo "            the signing role for the next demo run."
 echo ""
