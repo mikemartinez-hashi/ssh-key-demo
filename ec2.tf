@@ -28,7 +28,7 @@ data "aws_ami" "hc_base_ubuntu_2404" {
 
 resource "aws_security_group" "ssh_ca_demo" {
   name        = "vault-ssh-ca-demo"
-  description = "Vault SSH CA demo — inbound SSH only, no static key required"
+  description = "Vault SSH CA demo - inbound SSH only, no static key required"
 
   ingress {
     description = "SSH via Vault-signed certificate"
