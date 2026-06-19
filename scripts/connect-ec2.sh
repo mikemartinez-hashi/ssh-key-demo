@@ -31,14 +31,31 @@ if [[ "${1:-}" == "--longterm" ]]; then
   ROLE_LABEL="DARK FLEET DEVICE (long TTL)"
 fi
 
-# Pull connection details from Terraform outputs
-EC2_IP=$(terraform output -raw ec2_target_public_ip 2>/dev/null)
-DEMO_USER=$(terraform output -raw ec2_demo_user 2>/dev/null)
+# Resolve EC2 connection details. Priority order:
+#   1. Env vars EC2_IP and DEMO_USER (handy when state lives in HCP Terraform)
+#   2. Local 'terraform output' (works if this dir is wired to the workspace)
+#
+# To find these values in the HCP Terraform UI:
+#   Workspace -> Overview -> Outputs:
+#     ec2_target_public_ip  -> EC2_IP
+#     ec2_demo_user         -> DEMO_USER
+#
+# Quick one-off run:
+#   EC2_IP=1.2.3.4 DEMO_USER=demo-tech ./scripts/connect-ec2.sh
+EC2_IP="${EC2_IP:-$(terraform output -raw ec2_target_public_ip 2>/dev/null || true)}"
+DEMO_USER="${DEMO_USER:-$(terraform output -raw ec2_demo_user 2>/dev/null || true)}"
+DEMO_USER="${DEMO_USER:-demo-tech}"
 
 if [ -z "$EC2_IP" ]; then
   echo ""
-  echo "ERROR: Could not get EC2 public IP from terraform output."
-  echo "       Has 'terraform apply' been run with valid AWS credentials?"
+  echo "ERROR: Could not determine EC2 public IP."
+  echo "       Either:"
+  echo "         - Set EC2_IP=<ip> as an env var, or"
+  echo "         - Run this from a directory wired to the Terraform workspace"
+  echo "           (terraform login + terraform init against HCP TF)."
+  echo ""
+  echo "       Find the value in HCP Terraform under:"
+  echo "         Workspace -> Overview -> Outputs -> ec2_target_public_ip"
   exit 1
 fi
 
@@ -137,7 +154,7 @@ echo " Cert issued by Vault. EC2 verified cert locally. Connected."
 echo "============================================================"
 echo ""
 echo " Next: run ./scripts/revoke-and-test.sh to see revocation"
-echo "       (revocation test will still use the Docker container)"
+echo "       (revocation test now runs end-to-end against this EC2 instance)"
 echo ""
 
 # Save role name for revoke script

@@ -63,14 +63,22 @@ Point to the instance details panel and call out:
 > access. If you tried to SSH in right now with a normal keypair, you'd get
 > rejected."
 
-**Optional dramatic moment** — in Terminal 2, try the obvious thing:
+**Do this — the dramatic moment** (tested, works cleanly). In Terminal 2:
 
 ```bash
 ssh ubuntu@<ec2-public-ip>
-# Permission denied (publickey).
 ```
 
-> "Right. No keys, no entry. So how does anyone ever get in?"
+You'll get:
+```
+Permission denied (publickey).
+```
+
+> "Right. The default Ubuntu user, no keys configured, gets nothing. There
+> is no way into this box with a static credential. So how does anyone
+> ever get in?"
+
+Cue the transition to Vault.
 
 ---
 
