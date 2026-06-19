@@ -1,201 +1,146 @@
 #!/usr/bin/env bash
 # =============================================================================
-# scripts/issue-and-connect.sh — Vault SSH CA Demo
-# Step 2 of the live demo: Issue a Vault-signed SSH certificate and use it
-# to connect to the target instance.
+# STEPS 3, 4, 5: AUTHENTICATE → SIGN → CONNECT
 #
-# What this demonstrates to Allen Control Systems:
-#   • Vault as an SSH CA — no static keys distributed to devices
-#   • Short-lived certificates with a full audit trail
-#   • Operator authenticates to Vault (not to the device) to gain access
+# This is the runtime flow a technician follows every time they need
+# access to a device. The device never contacts Vault at any point.
 #
-# Prerequisites (set these before running):
-#   export VAULT_ADDR="http://127.0.0.1:8200"
-#   export VAULT_TOKEN="$(cd .. && terraform output -raw demo_vault_token)"
-#   export TARGET_IP="$(cd .. && terraform output -raw target_public_ip)"
+# What this script does:
+#   3. Authenticates to Vault (simulated here with root token)
+#   4. Requests a signed certificate from Vault for the technician's public key
+#   5. Uses that signed cert to SSH into the demo target
 #
-# Optional overrides:
-#   export DEMO_PRINCIPAL="demo-tech"   # Default: demo-tech
-#   export MOUNT_PATH="ssh-client-signer"
-#   export ROLE_NAME="technician-role"
-#   export DEMO_KEY_PATH="~/.ssh/demo_key"
+# Usage:
+#   ./scripts/issue-and-connect.sh              # short TTL (technician role)
+#   ./scripts/issue-and-connect.sh --longterm   # long TTL (dark fleet role)
 # =============================================================================
 
 set -euo pipefail
 
-# ── Color helpers ─────────────────────────────────────────────────────────────
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
-CYAN='\033[0;36m'; BOLD='\033[1m'; RESET='\033[0m'
-BLUE='\033[0;34m'; MAGENTA='\033[0;35m'
-
-banner() { echo -e "\n${BOLD}${CYAN}══════════════════════════════════════════════════${RESET}"; echo -e "${BOLD}${CYAN}  $1${RESET}"; echo -e "${BOLD}${CYAN}══════════════════════════════════════════════════${RESET}\n"; }
-step()   { echo -e "${BOLD}${BLUE}▶ STEP $1:${RESET} $2"; }
-info()   { echo -e "  ${CYAN}ℹ${RESET}  $1"; }
-ok()     { echo -e "  ${GREEN}✅${RESET} $1"; }
-warn()   { echo -e "  ${YELLOW}⚠${RESET}  $1"; }
-fail()   { echo -e "  ${RED}❌${RESET} $1"; }
-
-# ── Defaults ──────────────────────────────────────────────────────────────────
 VAULT_ADDR="${VAULT_ADDR:-http://127.0.0.1:8200}"
-DEMO_PRINCIPAL="${DEMO_PRINCIPAL:-demo-tech}"
-MOUNT_PATH="${MOUNT_PATH:-ssh-client-signer}"
-ROLE_NAME="${ROLE_NAME:-technician-role}"
-DEMO_KEY_PATH="${DEMO_KEY_PATH:-${HOME}/.ssh/demo_key}"
+VAULT_TOKEN="${VAULT_TOKEN:-root}"
+CONTAINER_NAME="allen-control-demo-device"
+DEMO_USER="demo-tech"
+SSH_PORT="2222"
+CERT_DIR="/tmp/vault-ssh-demo"
+KEY_FILE="${CERT_DIR}/technician_key"
+CERT_FILE="${CERT_DIR}/technician_key-cert.pub"
 
-# ── Preflight checks ──────────────────────────────────────────────────────────
-banner "🔐 Vault SSH CA Demo — Issue & Connect"
-
-echo -e "${BOLD}Pre-flight checks...${RESET}"
-
-if [[ -z "${VAULT_TOKEN:-}" ]]; then
-  fail "VAULT_TOKEN is not set."
-  echo "     Run: export VAULT_TOKEN=\"\$(cd .. && terraform output -raw demo_vault_token)\""
-  exit 1
-fi
-ok "VAULT_TOKEN is set"
-
-if [[ -z "${TARGET_IP:-}" ]]; then
-  fail "TARGET_IP is not set."
-  echo "     Run: export TARGET_IP=\"\$(cd .. && terraform output -raw target_public_ip)\""
-  exit 1
-fi
-ok "TARGET_IP = ${TARGET_IP}"
-
-if ! command -v vault &>/dev/null; then
-  fail "vault CLI not found in PATH. Install from: https://developer.hashicorp.com/vault/downloads"
-  exit 1
-fi
-ok "vault CLI found: $(vault version | head -1)"
-
-if ! command -v ssh &>/dev/null; then
-  fail "ssh not found in PATH."
-  exit 1
-fi
-ok "ssh found"
-
-echo ""
-
-# ── STEP 1: Generate demo SSH key pair ────────────────────────────────────────
-step 1 "Generate demo operator SSH key pair"
-info "Key path: ${DEMO_KEY_PATH}"
-
-if [[ -f "${DEMO_KEY_PATH}" ]]; then
-  warn "Key already exists at ${DEMO_KEY_PATH}, reusing it."
-  warn "Delete it first if you want a fresh key for this demo run."
-else
-  ssh-keygen \
-    -t rsa \
-    -b 4096 \
-    -f "${DEMO_KEY_PATH}" \
-    -N "" \
-    -C "vault-ssh-ca-demo-operator-$(date +%Y%m%d)" \
-    -q
-  ok "New RSA 4096-bit key pair generated"
+# Determine which role to use
+ROLE="technician-role"
+ROLE_LABEL="TECHNICIAN (short TTL)"
+if [[ "${1:-}" == "--longterm" ]]; then
+  ROLE="technician-role-longterm"
+  ROLE_LABEL="DARK FLEET DEVICE (long TTL)"
 fi
 
-chmod 600 "${DEMO_KEY_PATH}"
-chmod 644 "${DEMO_KEY_PATH}.pub"
+mkdir -p "$CERT_DIR"
+chmod 700 "$CERT_DIR"
 
 echo ""
-info "Operator public key:"
-echo -e "  ${MAGENTA}$(cat ${DEMO_KEY_PATH}.pub)${RESET}"
+echo "============================================================"
+echo " STEPS 3, 4, 5: Authenticate → Sign → Connect"
+echo " Role: ${ROLE_LABEL}"
+echo "============================================================"
 echo ""
 
-# ── STEP 2: Request a signed certificate from Vault ───────────────────────────
-step 2 "Request signed SSH certificate from Vault"
-info "Vault address: ${VAULT_ADDR}"
-info "Signing endpoint: ${MOUNT_PATH}/sign/${ROLE_NAME}"
-info "Valid principal: ${DEMO_PRINCIPAL}"
-
-CERT_PATH="${DEMO_KEY_PATH}-cert.pub"
-
+# -----------------------------------------------------------------------
+# STEP 3: AUTHENTICATE
+# In production this is the technician hitting Vault via SSO (OIDC/LDAP).
+# Here we use the root token to simulate an authenticated session.
+# -----------------------------------------------------------------------
+echo "[Step 3] AUTHENTICATE — technician hits Vault via SSO"
 echo ""
-echo -e "  ${BOLD}Running:${RESET} vault write -field=signed_key \\"
-echo    "    ${MOUNT_PATH}/sign/${ROLE_NAME} \\"
-echo    "    public_key=@${DEMO_KEY_PATH}.pub"
+echo "  In production: technician logs in via OIDC/SAML/LDAP."
+echo "  Vault checks policy: is this person allowed to request"
+echo "  a cert for this role, this principal, this device class?"
 echo ""
-
-SIGNED_KEY=$(vault write \
-  -field=signed_key \
-  "${MOUNT_PATH}/sign/${ROLE_NAME}" \
-  public_key=@"${DEMO_KEY_PATH}.pub" \
-  2>&1)
-
-if [[ $? -ne 0 ]]; then
-  fail "Certificate signing failed:"
-  echo "  ${SIGNED_KEY}"
-  exit 1
-fi
-
-echo "${SIGNED_KEY}" > "${CERT_PATH}"
-chmod 644 "${CERT_PATH}"
-ok "Certificate signed and saved to ${CERT_PATH}"
-
-echo ""
-info "Certificate details:"
-ssh-keygen -L -f "${CERT_PATH}" | sed 's/^/  /'
+echo "  For this demo: using root token (simulates authenticated session)"
 echo ""
 
-# ── STEP 3: SSH to target using the signed certificate ────────────────────────
-step 3 "Authenticate to target using Vault-issued certificate"
-info "Target: ${DEMO_PRINCIPAL}@${TARGET_IP}"
-info "Key: ${DEMO_KEY_PATH}"
-info "Cert: ${CERT_PATH}"
+# Generate a fresh keypair for this technician session
+# (In practice the technician uses their existing SSH keypair)
+rm -f "$KEY_FILE" "$KEY_FILE.pub" "$CERT_FILE"
+ssh-keygen -t ed25519 -f "$KEY_FILE" -N "" -C "demo-technician" -q
 
-echo ""
-echo -e "  ${BOLD}Running:${RESET} ssh -i ${DEMO_KEY_PATH} \\"
-echo    "           -i ${CERT_PATH} \\"
-echo    "           ${DEMO_PRINCIPAL}@${TARGET_IP}"
+echo "  Technician's public key (will be sent to Vault for signing):"
+echo "  $(cat ${KEY_FILE}.pub | cut -c1-60)..."
 echo ""
 
-# Run the SSH session — executes whoami, date, hostname for the demo screen
-SSH_OUTPUT=$(ssh \
-  -i "${DEMO_KEY_PATH}" \
-  -i "${CERT_PATH}" \
+# -----------------------------------------------------------------------
+# STEP 4: SIGN
+# Vault signs the technician's public key and returns a certificate.
+# The certificate has a TTL, principal binding, and any constraints.
+# Vault's private CA key does this — the technician's private key
+# never leaves their machine.
+# -----------------------------------------------------------------------
+echo "[Step 4] SIGN — Vault signs the technician's public key"
+echo ""
+
+SIGN_RESPONSE=$(vault write \
+  -format=json \
+  "ssh-client-signer/sign/${ROLE}" \
+  public_key=@"${KEY_FILE}.pub" \
+  valid_principals="${DEMO_USER}")
+
+# Extract and save the signed certificate
+echo "$SIGN_RESPONSE" | jq -r '.data.signed_key' > "$CERT_FILE"
+chmod 600 "$CERT_FILE"
+
+# Pull cert metadata for display
+SERIAL=$(echo "$SIGN_RESPONSE" | jq -r '.data.serial_number // "n/a"')
+TTL=$(echo "$SIGN_RESPONSE" | jq -r '.lease_duration // "n/a"')
+
+echo "  Signed certificate issued."
+echo "  Serial:    ${SERIAL}"
+echo "  TTL:       ${TTL} seconds"
+echo ""
+echo "  Certificate preview (first 80 chars):"
+echo "  $(head -1 ${CERT_FILE} | cut -c1-80)..."
+echo ""
+
+# Show cert details (what's baked into the cert)
+echo "  Certificate details (ssh-keygen -L):"
+ssh-keygen -L -f "$CERT_FILE" 2>/dev/null | grep -E "Type:|Public key:|Signing CA:|Valid:|Principals:|Extensions:" | sed 's/^/    /'
+echo ""
+
+# Vault audit log will have captured this issuance event.
+# On the real demo: show Vault UI audit log or vault audit list here.
+echo "  [AUDIT] Vault has logged this cert issuance."
+echo "  Every issuance is recorded: who requested it, when,"
+echo "  which role, which principal. Full lineage."
+echo ""
+
+# -----------------------------------------------------------------------
+# STEP 5: CONNECT
+# The technician presents the signed cert to the device.
+# The device verifies the signature against the CA public key it
+# already trusts from provisioning. No Vault contact required.
+# -----------------------------------------------------------------------
+echo "[Step 5] CONNECT — SSH to device using the signed certificate"
+echo ""
+echo "  The device verifies the cert signature against the CA"
+echo "  public key pushed at provisioning. Fully offline verification."
+echo "  No callback to Vault. No network required."
+echo ""
+
+ssh \
+  -i "$KEY_FILE" \
+  -i "$CERT_FILE" \
   -o StrictHostKeyChecking=no \
   -o UserKnownHostsFile=/dev/null \
-  -o LogLevel=ERROR \
-  -o ConnectTimeout=15 \
-  "${DEMO_PRINCIPAL}@${TARGET_IP}" \
-  "echo '--- Remote session commands ---' && whoami && date && hostname && uptime && echo '--- End of session ---'" \
-  2>&1)
+  -p "$SSH_PORT" \
+  "${DEMO_USER}@127.0.0.1" \
+  "echo ''; echo '  === CONNECTED TO DEVICE ==='; echo '  User:     '$(whoami); echo '  Hostname: '$(hostname); echo '  Time:     '$(date); echo '  '; echo '  Access granted via Vault-signed certificate.'; echo '  Device verified the cert locally. Vault was not contacted.'; echo '  ==========================';"
 
-SSH_EXIT=$?
+echo ""
+echo "============================================================"
+echo " Demo complete: Steps 3, 4, 5 passed"
+echo " Cert issued by Vault. Device verified offline. Connected."
+echo "============================================================"
+echo ""
+echo " Next: run ./scripts/revoke-and-test.sh to see revocation"
+echo ""
 
-if [[ $SSH_EXIT -eq 0 ]]; then
-  echo ""
-  echo -e "${BOLD}${GREEN}╔═══════════════════════════════════════════════════════════════╗${RESET}"
-  echo -e "${BOLD}${GREEN}║  🎉  SUCCESS — Connected via Vault-issued SSH certificate!    ║${RESET}"
-  echo -e "${BOLD}${GREEN}╚═══════════════════════════════════════════════════════════════╝${RESET}"
-  echo ""
-  echo -e "${BOLD}Remote output:${RESET}"
-  echo "${SSH_OUTPUT}" | sed "s/^/  ${GREEN}│${RESET} /"
-  echo ""
-  ok "SSH session completed successfully using a Vault-issued certificate"
-  echo ""
-  echo -e "  ${CYAN}┌─────────────────────────────────────────────────────────┐${RESET}"
-  echo -e "  ${CYAN}│ 🗣  What to say to the customer:                        │${RESET}"
-  echo -e "  ${CYAN}│                                                         │${RESET}"
-  echo -e "  ${CYAN}│ \"We just connected to this field device without any     │${RESET}"
-  echo -e "  ${CYAN}│  static SSH keys. Vault signed a short-lived cert       │${RESET}"
-  echo -e "  ${CYAN}│  valid for 1 hour. The device never stored a key —      │${RESET}"
-  echo -e "  ${CYAN}│  it only trusts Vault's CA. Every access attempt is     │${RESET}"
-  echo -e "  ${CYAN}│  logged. Watch what happens when I revoke access.\"      │${RESET}"
-  echo -e "  ${CYAN}└─────────────────────────────────────────────────────────┘${RESET}"
-  echo ""
-  echo -e "  ${BOLD}Next step:${RESET} Run ${YELLOW}./revoke-and-test.sh${RESET} to demonstrate revocation."
-else
-  echo ""
-  echo -e "${BOLD}${RED}╔═══════════════════════════════════════════════════════════╗${RESET}"
-  echo -e "${BOLD}${RED}║  ❌  SSH connection failed (exit code: ${SSH_EXIT})              ║${RESET}"
-  echo -e "${BOLD}${RED}╚═══════════════════════════════════════════════════════════╝${RESET}"
-  echo ""
-  fail "Output: ${SSH_OUTPUT}"
-  echo ""
-  warn "Troubleshooting:"
-  echo "  1. Ensure the instance has finished cloud-init: check /var/log/cloud-init-vault-ssh-ca.log"
-  echo "  2. Verify TARGET_IP (${TARGET_IP}) is reachable on port 22 from your IP"
-  echo "  3. Confirm VAULT_TOKEN is valid: vault token lookup"
-  echo "  4. Check cert principal matches user: ssh-keygen -L -f ${CERT_PATH}"
-  exit 1
-fi
+# Save role name for revoke script
+echo "$ROLE" > "${CERT_DIR}/.last_role"

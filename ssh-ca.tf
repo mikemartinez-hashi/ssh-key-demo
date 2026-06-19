@@ -1,68 +1,56 @@
-# -----------------------------------------------------------------------------
-# ssh-ca.tf — Vault SSH Secrets Engine (CA Mode)
-# Mounts the SSH engine, generates the CA key pair inside Vault, and creates
-# a signing role scoped to the demo principal.
-# -----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# STEP 3 + 4: AUTHENTICATE and SIGN
+# Signing roles define what kind of certificate Vault will issue.
+# Two roles show the TTL difference between connected vs. dark-fleet devices.
+# ---------------------------------------------------------------------------
 
-# ── SSH Secrets Engine Mount ───────────────────────────────────────────────────
-
-resource "vault_mount" "ssh_client_signer" {
-  path        = var.mount_path
-  type        = "ssh"
-  description = "SSH Certificate Authority for Allen Control Systems demo — technician access to field devices"
-}
-
-# ── CA Key Pair Generation ─────────────────────────────────────────────────────
-# Vault generates and stores the CA key pair internally.
-# The private key never leaves Vault — only the public key is exported
-# (to the target instance's TrustedUserCAKeys). This is the key differentiator
-# vs. static key pairs: the private key is protected by Vault's seal mechanism.
-#
-# DEMO SIMPLIFICATION: In dev-server mode the seal is in-memory (no HSM, no
-# auto-unseal). For production, protect the CA key with an HSM or cloud KMS
-# auto-unseal (AWS KMS, Azure Key Vault, GCP Cloud KMS). See README §Production Deltas.
-
-resource "vault_ssh_secret_backend_ca" "demo_ca" {
-  backend              = vault_mount.ssh_client_signer.path
-  generate_signing_key = true  # Vault generates the key pair internally
-}
-
-# ── Technician Signing Role ────────────────────────────────────────────────────
-# This is the role the demo operator will use to issue short-lived SSH certs.
-# Key parameters for the customer demo narrative:
-#   - key_type = "ca"          → Certificate-based auth, not static keys
-#   - allowed_users            → Certificate can only log in as demo-tech
-#   - default_ttl              → Short-lived; expiry is enforcement, not revocation
-#   - allow_user_certificates  → User (not host) cert mode
-
+# Role for connected technicians: short TTL, routine access
 resource "vault_ssh_secret_backend_role" "technician" {
-  backend  = vault_mount.ssh_client_signer.path
-  name     = var.role_name
-  key_type = "ca"
+  name    = var.signing_role_name
+  backend = vault_mount.ssh.path
 
-  # Principal(s) the cert is valid for — must match a user on the target host
-  default_user  = var.demo_principal
-  allowed_users = var.demo_principal
+  key_type = "ca"  # CA mode: Vault signs the technician's public key
 
-  # Certificate lifetime — tunable via variables for different demo scenarios
-  # Must be strings in provider v4.x (e.g. "1h", "24h") or integer-as-string
-  ttl     = tostring(var.cert_ttl)
-  max_ttl = tostring(var.cert_max_ttl)
+  # Who the cert is valid for on the target device.
+  # Must match a user account on the device (sshd enforces this).
+  allowed_users = var.allowed_principal
+  default_user  = var.allowed_principal
 
-  # Restrict to user certificates only (not host certificates)
+  # Short TTL for routine connected-fleet technician access.
+  # After expiry the cert is rejected; technician requests a new one from Vault.
+  ttl     = var.technician_cert_ttl
+  max_ttl = var.technician_cert_ttl
+
+  # Allow the cert to extend the SSH agent (required for some tooling)
   allow_user_certificates = true
-  allow_host_certificates = false
 
-  # Only allow bare IPs/hostnames reachable from the demo env
-  # Leaving allowed_domains empty — we are issuing user certs, not host certs
-  allow_subdomains    = false
-  allow_bare_domains  = false
+  # Optional constraints that can be baked into every cert:
+  # - Restrict source IPs (technician laptop ranges)
+  # - Restrict allowed commands (read-only diagnostic commands only)
+  # Uncomment and configure these for a production deployment:
+  #
+  # allowed_extensions = "permit-pty"
+  # default_extensions = {
+  #   permit-pty = ""
+  # }
+}
 
-  # Extensions included in every issued certificate
-  # permit-pty is required for interactive SSH sessions
-  # In provider v4.x the attribute is default_extensions (a map of string → string)
-  default_extensions = {
-    "permit-pty"              = ""
-    "permit-agent-forwarding" = ""
-  }
+# Role for long-lived offline device access: TTL matches operational reality
+# This is the dark-fleet scenario Justin described: device ships, goes offline,
+# technician needs SSH access years later with no network path back to Vault.
+resource "vault_ssh_secret_backend_role" "device_longterm" {
+  name    = "${var.signing_role_name}-longterm"
+  backend = vault_mount.ssh.path
+
+  key_type      = "ca"
+  allowed_users = var.allowed_principal
+  default_user  = var.allowed_principal
+
+  # Long TTL: set to match the device's expected operational lifetime.
+  # Default here is 10 years. Adjust via var.device_cert_ttl.
+  # Note: cert validity depends on device clock accuracy over this window.
+  ttl     = var.device_cert_ttl
+  max_ttl = var.device_cert_ttl
+
+  allow_user_certificates = true
 }

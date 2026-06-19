@@ -1,439 +1,382 @@
-# 🔐 Vault SSH CA Demo — Allen Control Systems
+# Vault SSH CA Demo — Allen Control Systems
 
-**Option 2: Vault as SSH Certificate Authority**
-
-A complete, live-demo-ready Terraform configuration proving HashiCorp Vault as a centralized SSH Certificate Authority. Demonstrates short-lived certificate issuance, centralized revocation with zero target-side changes, and full audit lineage — all requirements for field-device SSH access in defense/robotics environments.
-
----
-
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    Demo Operator (you)                       │
-│                                                             │
-│  vault write ssh-client-signer/sign/technician-role         │
-│           ↓ Vault signs the cert with CA private key        │
-│  ssh -i demo_key -i demo_key-cert.pub demo-tech@<target>   │
-└─────────────────────────────────────────────────────────────┘
-         │                              │
-         ▼                              ▼
-┌─────────────────┐          ┌──────────────────────────────┐
-│   Vault Dev     │          │   AWS EC2 (demo target)       │
-│   Server        │          │                              │
-│                 │◀─ CA pubkey in TrustedUserCAKeys        │
-│  SSH Secrets    │          │  demo-tech user account       │
-│  Engine (CA)    │          │  sshd validates cert sig      │
-│                 │          │  against Vault CA pub key     │
-│  Audit Log      │          │  Port 22: operator IP only    │
-└─────────────────┘          └──────────────────────────────┘
-```
-
-**Key design points:**
-- The CA private key **never leaves Vault** — only the public key is distributed
-- Certificates are short-lived (1 hour default) — expiry is a second enforcement layer
-- Revocation = CA key rotation — one command, zero target changes, immediate effect
-- Every issuance and revocation is in Vault's tamper-evident audit log
+SSH Certificate Authority workflow demo using Vault and Terraform.
+Maps directly to the five-step workflow on slide 3 of the deck.
 
 ---
 
-## File Structure
+## Prerequisites
 
-```
-ssh-ca-demo/
-  main.tf                   ← Provider config + audit device
-  ssh-ca.tf                 ← SSH engine mount, CA config, signing role
-  policy.tf                 ← Vault policies + demo operator token
-  target.tf                 ← EC2 instance, security group, cloud-init
-  variables.tf              ← All configurable values
-  outputs.tf                ← CA key, IPs, convenience commands
-  templates/
-    cloud-init.sh.tpl       ← EC2 bootstrap: creates demo-tech, configures sshd
-  scripts/
-    issue-and-connect.sh    ← Demo step 2: issue cert, SSH connect
-    revoke-and-test.sh      ← Demo step 3: revoke CA, verify denial, show audit
-    teardown.sh             ← Post-demo cleanup
-  .gitignore                ← Excludes all secrets and state
-  README.md                 ← This file
-```
+- Terraform `~> 1.9`
+- Vault CLI installed and on your PATH
+- `jq` (for JSON parsing in the scripts)
+- A running Vault dev server (instructions below)
+- **Docker** — for the local container demo path (optional if using EC2)
+- **AWS credentials** — for the EC2 demo path (optional if using Docker)
 
 ---
 
-## Pre-Flight Checklist
+## Quick Start
 
-Run through this **before the customer arrives**. Each step takes 1–2 minutes.
-
----
-
-### 0. One-time HCP Terraform setup
-
-> Skip this if you've already done it for this project.
-
-**a. Log in to HCP TF from the CLI**
-```bash
-terraform login
-# Opens browser → log in to app.terraform.io → paste the generated token
-```
-
-**b. Create the workspace in your HCP TF org**
-
-Either via the HCP TF UI or CLI:
-```bash
-# UI path: app.terraform.io → New Workspace → CLI-Driven Workflow
-# Workspace name: vault-ssh-ca-demo
-```
-
-**c. Set execution mode to Local**
-
-> This is required. The demo uses `local-exec` provisioners and writes your operator key to `~/.ssh/` — these only work in local execution mode.
-
-```
-HCP TF UI: vault-ssh-ca-demo workspace → Settings → General → Execution Mode → Local → Save
-```
-
-**d. Add workspace variables (Environment Variable type)**
-
-In the workspace → Variables → Add variable → **Environment variable**:
-
-| Variable | Value | Sensitive? | Notes |
-|---|---|---|---|
-| `AWS_ACCESS_KEY_ID` | `AKIA...` | No | Your AWS access key |
-| `AWS_SECRET_ACCESS_KEY` | `...` | **Yes** | Your AWS secret key |
-| `AWS_SESSION_TOKEN` | `...` | **Yes** | Only if using temporary creds |
-| `VAULT_ADDR` | `http://127.0.0.1:8200` | No | Update if using HCP Vault Dedicated |
-| `VAULT_TOKEN` | `root` | **Yes** | Your Vault token |
-
-Add these as **Terraform variables** (not env vars):
-
-| Variable | Value | Notes |
-|---|---|---|
-| `operator_ip` | your IP (see below) | Required — scopes SSH security group |
-
-> To find your IP: `curl -s https://checkip.amazonaws.com`
-
----
-
-### 1. Start Vault dev server (terminal 1 — leave running)
+### 1. Start Vault dev server
 
 ```bash
-vault server -dev -dev-root-token-id="root"
+vault server -dev -dev-root-token-id=root
 ```
 
-Expected output:
-```
-==> Vault server configuration:
-     Api Address: http://127.0.0.1:8200
-...
-Root Token: root
-```
+Leave this running in a separate terminal. The dev server starts unsealed
+with a root token of `root`. This is appropriate for demos only.
 
-> **⚠️ Dev-mode note for customer:** "We're using Vault dev-server for the demo environment. In production this would be an HCP Vault Dedicated cluster or self-managed Vault Enterprise. The SSH CA workflow is identical — only the cluster provisioning changes."
-
-### 2. Set local env vars and init (terminal 2 — your working terminal)
+In a second terminal, set environment variables:
 
 ```bash
-# Point the TF CLI at your HCP TF org
-export TF_CLOUD_ORGANIZATION="your-hcp-tf-org-name"   # ← replace with your org
-
-# Workspace name (matches what you created in HCP TF)
-export TF_WORKSPACE="vault-ssh-ca-demo"
-
-# These come from HCP TF workspace variables — set them locally too for
-# the demo scripts (which run outside of Terraform)
 export VAULT_ADDR="http://127.0.0.1:8200"
 export VAULT_TOKEN="root"
 ```
 
-### 3. Terraform init + apply
-
-```bash
-cd /path/to/ssh-ca-demo
-terraform init      # pulls providers, connects to HCP TF backend
-terraform apply
-```
-
-Expected duration: **3–5 minutes** (EC2 bootstrap + SSH readiness check).
-
-Expected final output block:
-```
-Apply complete! Resources: 12 added, 0 changed, 0 destroyed.
-
-Outputs:
-
-vault_ca_public_key = "ssh-rsa AAAA..."
-vault_sign_endpoint = "ssh-client-signer/sign/technician-role"
-target_public_ip    = "54.x.x.x"
-audit_log_path      = "/tmp/vault-audit.log"
-```
-
-State is stored in HCP TF. View it at:
-`https://app.terraform.io/app/<your-org>/workspaces/vault-ssh-ca-demo`
-
-### 4. Export demo environment variables
-
-```bash
-# Paste the output of this command:
-terraform output -raw export_env_command
-```
-
-Then run the exported commands:
-```bash
-export VAULT_ADDR="http://127.0.0.1:8200"
-export VAULT_TOKEN="$(terraform output -raw demo_vault_token)"
-export TARGET_IP="$(terraform output -raw target_public_ip)"
-export DEMO_PRINCIPAL="demo-tech"
-export MOUNT_PATH="ssh-client-signer"
-export ROLE_NAME="technician-role"
-```
-
-### 5. Verify Vault and audit device
+Verify Vault is running:
 
 ```bash
 vault status
-vault audit list
-# Expected: demo-file/ at /tmp/vault-audit.log
+```
+
+Expected output:
+```
+Key             Value
+---             -----
+Seal Type       shamir
+Initialized     true
+Sealed          false
+...
 ```
 
 ---
 
-## Live Demo Script (5 Steps)
+### 2. Deploy the Vault configuration via Terraform
 
-> **Presenter tip:** Run each command yourself. Paste commands into a large-font terminal (font size 24+). Have this README on a second screen.
-
----
-
-### Step 1 — Show the CA is Vault-managed
-
-**What to say:**
-> "Before we look at a single SSH command, let me show you where the CA lives. This is Vault's SSH secrets engine. The CA private key was generated inside Vault and has never left it."
-
-**Commands:**
 ```bash
-# Show the SSH mount is active
-vault secrets list | grep ssh
-
-# Show the CA public key (the private key is sealed inside Vault)
-vault read ssh-client-signer/config/ca
-
-# Show the signing role configuration
-vault read ssh-client-signer/roles/technician-role
+terraform init
+terraform apply -auto-approve
 ```
 
-**Expected output highlights:**
+Expected output (abbreviated):
 ```
-key_type    ca
-default_ttl 3600        ← 1-hour certs
-allowed_users demo-tech  ← principal enforcement
+vault_mount.ssh: Creating...
+vault_mount.ssh: Creation complete
+vault_ssh_secret_backend_ca.this: Creating...
+vault_ssh_secret_backend_ca.this: Creation complete
+vault_ssh_secret_backend_role.technician: Creating...
+vault_ssh_secret_backend_role.device_longterm: Creating...
+vault_policy.ssh_cert_issuer: Creating...
+vault_audit.demo_log: Creating...
+
+Apply complete! Resources: 6 added.
+
+Outputs:
+
+ca_public_key = "ecdsa-sha2-nistp256 AAAA..."
+provisioning_instructions = <<EOT
+  === STEP 2: PROVISION (one-time, per device) ===
+  Add the following to /etc/ssh/sshd_config on each target device:
+    TrustedUserCAKeys /etc/ssh/vault_ca.pub
+  ...
+EOT
 ```
+
+**What to say at this point:**
+
+> "Everything you just saw Terraform create is what would normally be done once
+> by your platform team when Vault is first deployed. The CA keypair was
+> generated inside Vault — I never saw the private key, and neither did
+> Terraform. It's sealed in Vault's encrypted backend."
 
 ---
 
-### Step 2 — Issue a certificate and connect
+### 3. Step 2: Provision — bootstrap device trust
 
-**What to say:**
-> "Now I'll play the role of a field technician. I authenticate to Vault — not to the device — and Vault signs a certificate. Watch how the device accepts it."
+```bash
+chmod +x scripts/*.sh
+./scripts/setup-target.sh
+```
 
-**Command:**
+This script:
+- Pulls the CA public key from Vault
+- Starts a Docker container simulating a target device
+- Writes the CA public key into the container's sshd config as `TrustedUserCAKeys`
+- Restarts sshd
+
+Expected output (abbreviated):
+```
+[1/5] Fetching CA public key from Vault...
+      CA public key retrieved.
+
+[2/5] Starting demo target device (Docker container)...
+      Container started: allen-control-demo-device (SSH on port 2222)
+
+[4/5] Writing CA public key to device sshd config...
+[5/5] Reloading sshd config...
+
+STEP 2 COMPLETE: Device trust bootstrapped
+The container is now running sshd.
+It trusts any SSH certificate signed by Vault's CA.
+It has NO live connection to Vault — trust is baked in.
+```
+
+**What to say at this point:**
+
+> "This is the one-time provisioning step. In your world this happens at the
+> manufacture bench or during a service install — any time the device is in
+> your hands. After this the device is ready to ship. It never needs to contact
+> Vault again to validate access."
+
+---
+
+### 4. Steps 3, 4, 5: Issue a cert and connect
+
 ```bash
 ./scripts/issue-and-connect.sh
 ```
 
-**Expected output:**
+Expected output (abbreviated):
 ```
-══════════════════════════════════════════════════
-  🔐 Vault SSH CA Demo — Issue & Connect
-══════════════════════════════════════════════════
+[Step 3] AUTHENTICATE — technician hits Vault via SSO
+  Technician's public key (will be sent to Vault for signing):
+  ssh-ed25519 AAAA...
 
-▶ STEP 1: Generate demo operator SSH key pair
-  ✅ New RSA 4096-bit key pair generated
+[Step 4] SIGN — Vault signs the technician's public key
+  Signed certificate issued.
+  Serial:    16:bb:...
+  TTL:       3600 seconds
 
-▶ STEP 2: Request signed SSH certificate from Vault
-  ✅ Certificate signed and saved to ~/.ssh/demo_key-cert.pub
+  Certificate details (ssh-keygen -L):
+          Type: ecdsa-sha2-nistp256-cert-v01@openssh.com user certificate
+          Public key: ED25519-CERT ...
+          Signing CA: ECDSA ...
+          Valid: from 2026-06-19T... to 2026-06-19T...
+          Principals: demo-tech
 
-  Certificate details:
-        Type: ssh-rsa-cert-v01@openssh.com user certificate
-        Public key: RSA-CERT SHA256:...
-        Signing CA: RSA SHA256:...        ← This is Vault's CA
-        Key ID: "vault-technician-role-..."
-        Serial: 123456789
-        Valid: from 2026-06-17T... to 2026-06-17T...  ← 1 hour window
-        Principals: demo-tech
-        Extensions: permit-pty permit-agent-forwarding
+  [AUDIT] Vault has logged this cert issuance.
 
-▶ STEP 3: Authenticate to target using Vault-issued certificate
-  ✅ SSH session completed successfully
+[Step 5] CONNECT — SSH to device using the signed certificate
 
-  Remote output:
-  │ demo-tech              ← whoami: correct user, no static key used
-  │ Tue Jun 17 19:30:00 UTC 2026
-  │ ip-10-0-1-42           ← hostname of the target device
+  === CONNECTED TO DEVICE ===
+  User:     demo-tech
+  Hostname: <container-id>
+  Time:     Fri Jun 19 ...
+  Access granted via Vault-signed certificate.
+  Device verified the cert locally. Vault was not contacted.
+  ==========================
 ```
 
-**Customer talking point:**
-> "Notice: no password, no static key sent to the device. The device validated the certificate signature against Vault's CA public key — the same key that's now in `/etc/ssh/vault_ca.pub` on the target. The private half of that CA key is locked inside Vault."
+**What to say at this point:**
+
+> "The technician authenticated to Vault through your SSO. Vault signed their
+> public key and returned a certificate. Then they SSH'd to the device — which
+> is offline, no network, no callback to Vault — and the device verified the
+> signature against the CA key it already trusts from provisioning. That's the
+> entire runtime flow. The device has no live dependency on Vault at all."
+
+To demonstrate the long-lived dark fleet variant:
+
+```bash
+./scripts/issue-and-connect.sh --longterm
+```
+
+The certificate TTL will show as 87,600 hours (10 years) instead of 1 hour,
+demonstrating the configurable TTL for offline devices that ship and never
+reconnect.
 
 ---
 
-### Step 3 — Revoke access via CA rotation
+### 5. Revocation demo
 
-**What to say:**
-> "Now imagine this technician should no longer have access — they've left the project, or the device is being decommissioned. One command in Vault revokes access to everything that CA signed. No changes to the device."
-
-**Command:**
 ```bash
 ./scripts/revoke-and-test.sh
 ```
 
-**Expected output (key sections):**
-
+Expected output (abbreviated):
 ```
-▶ STEP 1: Show current certificate metadata (before revocation)
-  Type: ssh-rsa-cert-v01@openssh.com user certificate
-  Valid: from ... to ...+1h      ← Still within validity window
+[1/4] Confirming cert issuance works before revocation...
+  Cert issuance: OK (access currently active)
 
-▶ STEP 2: Rotate the Vault CA
-  ⚡ This is the revocation event
-  ✅ CA key rotated — all previously issued certificates are now cryptographically invalid
+[2/4] INCIDENT: Revoking access — deleting signing role from Vault
+  Role deleted. Vault will now refuse to sign certs for this role.
 
-▶ STEP 3: Re-attempt SSH connection with the now-revoked certificate
-  ╔═══════════════════════════════════════════════════════════════╗
-  ║  🔒  ACCESS DENIED — Certificate Revoked via CA Rotation     ║
-  ║      The old certificate is cryptographically invalid.        ║
-  ║      The target device was NOT modified.                      ║
-  ╚═══════════════════════════════════════════════════════════════╝
+[3/4] Attempting cert issuance after revocation...
+  Result: DENIED
+  Vault output: Error writing data to ssh-client-signer/sign/technician-role:
+  Error making API request... no handler for route 'ssh-client-signer/sign/technician-role'
 
-▶ STEP 4: Display Vault audit log — issuance and revocation lineage
-  ── Cert issuance events ──────────────────
-  {
-    "time": "2026-06-17T19:30:01Z",
-    "operation": "update",
-    "path": "ssh-client-signer/sign/technician-role",
-    "display_name": "token",
-    "policies": ["ssh-cert-issuer", "ssh-cert-auditor", "ssh-ca-rotator"]
-  }
+[4/4] HONEST TRADE-OFF: Testing already-issued cert on offline device
+  Result: STILL CONNECTED (cert TTL has not expired)
 
-  ── CA rotation events (revocation) ───────
-  {
-    "time": "2026-06-17T19:35:42Z",
-    "operation": "update",
-    "path": "ssh-client-signer/config/ca",
-    "display_name": "token"
-  }
+  This is the trade-off we showed on slide 5.
+  Vault's side: revocation is done. No new certs will be issued.
+  Device's side: it still trusts the existing cert until TTL expires.
 ```
 
-**Customer talking point:**
-> "Both events are in the audit log — issuance at 19:30, revocation at 19:35. This is the lineage record. If a device goes offline after field deployment and comes back online later, it will reject the old cert the moment the connection is attempted — because sshd will check the cert signature against the CA key, and the keys no longer match."
+**What to say at this point:**
+
+> "New cert issuance is blocked immediately, with no device touch. Any
+> technician trying to get credentials for this role gets a denial from Vault.
+> The already-issued cert on the device still works until its TTL expires —
+> that's the honest trade-off we talked about on the slide. For your dark
+> fleet, short TTLs where operationally acceptable, combined with Boundary for
+> the human access path, is how you close that window."
 
 ---
 
-### Step 4 — Show the audit log in detail (optional deep-dive)
-
-**What to say:**
-> "For your compliance team — here's how you'd query the lineage of any specific access event."
-
-**Commands:**
-```bash
-# Show all sign operations (every cert issuance)
-jq 'select(.request.path == "ssh-client-signer/sign/technician-role")
-    | {time, operation: .request.operation, client_token: .auth.client_token}' \
-  /tmp/vault-audit.log
-
-# Show the CA rotation event
-jq 'select(.request.path == "ssh-client-signer/config/ca" and .request.operation == "update")
-    | {time, operation: .request.operation}' \
-  /tmp/vault-audit.log
-```
-
 ---
 
-### Step 5 — Teardown (run after the demo)
+## EC2 demo path (real cloud target)
 
-**Command:**
-```bash
-cd scripts && ./teardown.sh
-```
+This is the live version of the demo: a real AWS instance with no static SSH key,
+access gated entirely by Vault-signed certificates.
 
-Or manually:
-```bash
-terraform destroy
-```
+### Prerequisites
 
-Both paths remove all AWS resources, Vault mounts, and local key files.
+AWS credentials must be available to Terraform (environment variables, AWS profile,
+or instance role). The instance uses the internal `hc-base-ubuntu-2404` AMI
+(owner `888995627335`) — you must be in an account with access to that AMI.
 
----
+### What gets created
 
-## Variables Reference
-
-| Variable | Default | Description |
-|---|---|---|
-| `vault_addr` | `http://127.0.0.1:8200` | Vault server URL |
-| `vault_token` | (env var) | Vault token — never hardcode |
-| `vault_namespace` | `""` | For HCP Vault Dedicated / Enterprise |
-| `mount_path` | `ssh-client-signer` | SSH engine mount path |
-| `role_name` | `technician-role` | SSH signing role name |
-| `demo_principal` | `demo-tech` | Linux username on target |
-| `cert_ttl` | `3600` | Cert lifetime in seconds (1 hour) |
-| `cert_max_ttl` | `86400` | Max cert lifetime (24 hours) |
-| `aws_region` | `us-east-1` | AWS region |
-| `instance_type` | `t3.micro` | EC2 instance size |
-| `operator_ip` | **(required)** | Your IP — used for SSH security group |
-| `demo_key_name` | `vault-ssh-ca-demo-operator` | AWS key pair name |
-
----
-
-## Production Deltas
-
-> These are simplifications made for demo clarity. Flag these honestly if the customer asks.
-
-| Demo Setup | Production Equivalent |
+| Resource | Purpose |
 |---|---|
-| Vault dev server (`vault server -dev`) | HCP Vault Dedicated or Vault Enterprise with HA, auto-unseal, and persistent storage |
-| In-memory CA key protection | CA key protected by HSM (AWS CloudHSM, Thales) or cloud KMS auto-unseal |
-| CA rotation as revocation | Per-certificate CRL/OCSP revocation (granular, per-cert, no CA rotation needed) |
-| EC2 in default VPC | Private subnet, no public IP, VPN or bastion for SSH |
-| File audit device at `/tmp` | Persistent, encrypted audit log shipped to SIEM (Splunk, Datadog, Sumo Logic) |
-| Single AWS region | Multi-region Vault replication for HA field connectivity |
-| `0.0.0.0/0` egress on target | Egress restricted to required endpoints only |
-| Self-signed SSH CA | CA cert signed by an enterprise PKI root for full chain validation |
+| `aws_instance.demo_target` | Ubuntu 24.04 instance, no key pair attached |
+| `aws_security_group.ssh_ca_demo` | Allows SSH (port 22) inbound, all outbound |
+| `user_data.sh.tpl` | Bakes in the Vault CA public key at launch |
 
-### FedRAMP Boundary Note (for Allen Control Systems)
+The `user_data` script runs at boot and:
+1. Creates the `demo-tech` user (matches `var.allowed_principal`)
+2. Writes the Vault CA public key to `/etc/ssh/vault_ca.pub`
+3. Drops `/etc/ssh/sshd_config.d/00-vault-ca.conf` — `TrustedUserCAKeys`, `PubkeyAuthentication yes`, `PasswordAuthentication no`
+4. Reloads sshd
 
-The FedRAMP High authorization boundary decision (HCP Vault Dedicated vs. self-managed Vault Enterprise) is a **separate confirmation step** with the customer's compliance team. This demo configuration is provider-agnostic at the SSH CA layer — only `main.tf` (provider block) and `target.tf` (compute resource) would differ. All `ssh-ca.tf` and `policy.tf` resources are identical.
+After boot the instance **never contacts Vault again**. That's the point.
+
+### Running the EC2 demo
+
+```bash
+# 1. Apply Terraform (Vault + EC2)
+terraform init
+terraform apply -auto-approve
+
+# 2. Confirm the instance is reachable (wait ~60s for cloud-init)
+terraform output ec2_target_public_ip
+
+# 3. Issue a Vault-signed cert and SSH in
+chmod +x scripts/*.sh
+./scripts/connect-ec2.sh
+
+# 4. Long-TTL variant (dark fleet scenario)
+./scripts/connect-ec2.sh --longterm
+```
+
+Expected output (abbreviated):
+
+```
+[Step 3] AUTHENTICATE — technician hits Vault via SSO
+  Technician's public key: ssh-ed25519 AAAA...
+
+[Step 4] SIGN — Vault signs the technician's public key
+  Signed certificate issued.
+  Serial:    16:bb:...
+  TTL:       3600 seconds
+
+[Step 5] CONNECT — SSH to EC2 instance using the signed certificate
+  The EC2 instance was configured to trust the Vault CA at launch.
+  It has no static key pair. It has never contacted Vault since boot.
+
+  === CONNECTED TO EC2 INSTANCE ===
+  User:     demo-tech
+  Hostname: ip-10-0-x-x
+  Time:     Thu Jun 19 ...
+  Access granted via Vault-signed certificate.
+  No static SSH key. No password. Only Vault.
+  =================================
+```
+
+**What to say at this point:**
+
+> "This is a real AWS instance — not a container, not a simulation. I attached
+> no key pair when it launched. The only way in is a certificate signed by Vault.
+> Watch: I delete the signing role from Vault and that's it — no new sessions,
+> no device touch required, no key rotation, no SSH config changes on the box."
+
+### Restricting SSH access by IP
+
+By default `ssh_allowed_cidr` is `["0.0.0.0/0"]`. For field demos, lock it down:
+
+```bash
+terraform apply -var='ssh_allowed_cidr=["<your-ip>/32"]'
+```
 
 ---
 
-## Troubleshooting
+### 6. Teardown
 
-### SSH connection fails with "Permission denied (publickey)"
-1. Verify the cert principal matches: `ssh-keygen -L -f ~/.ssh/demo_key-cert.pub`
-2. Confirm `demo-tech` user exists on target: check cloud-init log via EC2 console
-3. Verify sshd restarted with new CA: `sudo systemctl status sshd` on target
-4. Check `TrustedUserCAKeys` line in `/etc/ssh/sshd_config` on target
+```bash
+./scripts/teardown.sh
+```
 
-### revoke-and-test.sh: SSH still succeeds after rotation
-- sshd validates the CA key at connection time — if an existing session is open, it won't be affected until the next connection attempt
-- Close any existing SSH sessions and retry
-
-### Vault audit log is empty
-- Confirm audit device is enabled: `vault audit list`
-- If Vault is on a remote host, the log is on that host — SSH to it to view
-
-### terraform apply fails on vault_ssh_secret_backend_ca
-- Confirm Vault is running: `vault status`
-- Confirm VAULT_TOKEN is the root token for dev server: `export VAULT_TOKEN="root"`
-- Confirm VAULT_ADDR matches: `echo $VAULT_ADDR`
+Removes the Docker container, local credential files, and all Vault resources
+via `terraform destroy`. Leaves no orphaned resources.
 
 ---
 
-## Acceptance Criteria Checklist
+## Variables
 
-- [ ] `terraform apply` succeeds with no manual intervention (beyond providing `operator_ip`)
-- [ ] `./scripts/issue-and-connect.sh` results in a successful SSH session using a Vault-issued certificate, not a static key
-- [ ] `./scripts/revoke-and-test.sh` results in a failed SSH connection after revocation, with no changes to the target instance
-- [ ] Audit log entries for both issuance and revocation are retrievable and human-readable
-- [ ] README walks through the exact live-demo script in order with expected output
-- [ ] `terraform destroy` + `teardown.sh` leaves no orphaned cloud resources, Vault mounts, or local cert files
+| Variable | Default | Purpose |
+|---|---|---|
+| `vault_address` | `http://127.0.0.1:8200` | Vault server address |
+| `vault_token` | `root` | Auth token (dev server only) |
+| `ssh_mount_path` | `ssh-client-signer` | SSH engine mount path |
+| `signing_role_name` | `technician-role` | Signing role name |
+| `allowed_principal` | `demo-tech` | SSH principal on target device |
+| `technician_cert_ttl` | `1h` | TTL for connected technician certs |
+| `device_cert_ttl` | `87600h` | TTL for offline device certs (10yr) |
+| `demo_policy_name` | `ssh-cert-issuer` | Vault policy name |
+| `aws_region` | `us-east-1` | AWS region for the EC2 target |
+| `aws_instance_type` | `t3.micro` | EC2 instance type |
+| `ssh_allowed_cidr` | `["0.0.0.0/0"]` | CIDRs allowed inbound on port 22 |
+
+Override via `-var` or a `.tfvars` file. Never commit credential values.
 
 ---
 
-*Built by Antigravity · HashiCorp Vault SSH CA Demo · Allen Control Systems*
+## Production delta
+
+This demo simplifies several things that would be different in a real deployment:
+
+| Demo | Production |
+|---|---|
+| Vault dev server (single node, in-memory) | Vault Enterprise HA cluster, auto-unseal via KMS or HSM |
+| Root token for auth | SSO integration (OIDC/SAML/LDAP), short-lived tokens |
+| Docker container as target device | Actual device fleet with sshd baseline config |
+| Role deletion for revocation | CA rotation or CRL, depending on incident severity |
+| Logs to stdout | Audit device shipping to SIEM |
+| Single signing role | Roles per device class, team, and compliance tier |
+
+---
+
+## File structure
+
+```
+ssh-ca-demo/
+  versions.tf              # Provider constraints (Vault + AWS)
+  main.tf                  # SSH secrets engine mount + CA config (Step 1)
+  ssh-ca.tf                # Signing roles: technician + long-term (Steps 3-4)
+  policy.tf                # Vault policy + audit device
+  ec2.tf                   # EC2 target instance (real cloud demo)
+  variables.tf             # All configurable inputs
+  outputs.tf               # CA public key, EC2 IP, provisioning instructions
+  scripts/
+    user_data.sh.tpl       # EC2 bootstrap: creates demo-tech user, bakes in CA trust
+    setup-target.sh        # Step 2: provision device trust (Docker path)
+    issue-and-connect.sh   # Steps 3-4-5: auth, sign, connect (Docker path)
+    connect-ec2.sh         # Steps 3-4-5: auth, sign, connect (EC2 path)
+    revoke-and-test.sh     # Incident response and revocation
+    teardown.sh            # Full cleanup
+  README.md
+```
