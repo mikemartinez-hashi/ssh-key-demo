@@ -228,6 +228,64 @@ Expected output (abbreviated):
 
 ---
 
+## HCP Terraform + HCP Vault deployment
+
+This configuration is built to run cleanly in HCP Terraform against HCP Vault
+using **dynamic provider credentials** — no static Vault tokens, no AWS access
+keys checked into the workspace.
+
+### Required variable set (Vault)
+
+A variable set (e.g. `Vault Config`) scoped to the workspace must provide the
+following **environment** variables. HCP Terraform translates these into
+`VAULT_ADDR`, `VAULT_TOKEN`, and `VAULT_NAMESPACE` at run time:
+
+| Env variable | Value | Notes |
+|---|---|---|
+| `TFC_VAULT_PROVIDER_AUTH` | `true` | Enables dynamic credentials |
+| `TFC_VAULT_ADDR` | HCP Vault cluster URL | Sensitive |
+| `TFC_VAULT_NAMESPACE` | `admin` | Or your tenant namespace |
+| `TFC_VAULT_RUN_ROLE` | `tfc-admin-role` | Vault role bound to TFC workload identity |
+
+The bound Vault role (`TFC_VAULT_RUN_ROLE`) must have a policy that grants:
+
+```hcl
+path "sys/mounts/ssh-client-signer"        { capabilities = ["create","read","update","delete"] }
+path "sys/mounts/ssh-client-signer/tune"   { capabilities = ["update"] }
+path "ssh-client-signer/config/ca"         { capabilities = ["create","read","update","delete"] }
+path "ssh-client-signer/roles/*"           { capabilities = ["create","read","update","delete"] }
+path "sys/policies/acl/ssh-cert-issuer"    { capabilities = ["create","read","update","delete"] }
+```
+
+If the workspace apply fails with 403s, check this policy first.
+
+### AWS credentials
+
+Either a parallel dynamic-credentials var set (`TFC_AWS_*`) or workspace-scoped
+`AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` env vars. The `provider "aws"`
+block only sets `region`.
+
+### Audit device
+
+`var.enable_audit_device` defaults to `false`. **Keep it false for HCP Vault**
+— HCP Vault rejects audit-device creation via the API. Audit logs are surfaced
+through the HCP portal and audit-streaming destinations.
+
+### Local script execution against HCP Vault
+
+`scripts/connect-ec2.sh`, `setup-target.sh`, and `revoke-and-test.sh` run from
+your laptop, not from HCP Terraform. To hit HCP Vault, export:
+
+```bash
+export VAULT_ADDR="https://<your-cluster>.vault.hashicorp.cloud:8200"
+export VAULT_NAMESPACE="admin"
+export VAULT_TOKEN="<short-lived token from HCP portal or auth method>"
+```
+
+Without `VAULT_NAMESPACE`, `vault write ssh-client-signer/sign/...` returns 404.
+
+---
+
 ## EC2 demo path (real cloud target)
 
 This is the live version of the demo: a real AWS instance with no static SSH key,
@@ -329,14 +387,13 @@ via `terraform destroy`. Leaves no orphaned resources.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `vault_address` | `http://127.0.0.1:8200` | Vault server address |
-| `vault_token` | `root` | Auth token (dev server only) |
 | `ssh_mount_path` | `ssh-client-signer` | SSH engine mount path |
 | `signing_role_name` | `technician-role` | Signing role name |
 | `allowed_principal` | `demo-tech` | SSH principal on target device |
 | `technician_cert_ttl` | `1h` | TTL for connected technician certs |
 | `device_cert_ttl` | `87600h` | TTL for offline device certs (10yr) |
 | `demo_policy_name` | `ssh-cert-issuer` | Vault policy name |
+| `enable_audit_device` | `false` | Enable file audit device. Leave false for HCP Vault. |
 | `aws_region` | `us-east-1` | AWS region for the EC2 target |
 | `aws_instance_type` | `t3.micro` | EC2 instance type |
 | `ssh_allowed_cidr` | `["0.0.0.0/0"]` | CIDRs allowed inbound on port 22 |

@@ -33,8 +33,12 @@ resource "vault_policy" "ssh_cert_issuer" {
 }
 
 # Enable the file audit device so log entries are visible during the demo.
-# In production this would ship to a SIEM. For the demo, logs go to stdout.
+# Gated off by default: HCP Vault rejects audit-device creation via the API
+# (audit is centrally managed and surfaced through the HCP portal/streaming).
+# Set var.enable_audit_device = true only when targeting a self-managed Vault.
 resource "vault_audit" "demo_log" {
+  count = var.enable_audit_device ? 1 : 0
+
   type = "file"
 
   options = {

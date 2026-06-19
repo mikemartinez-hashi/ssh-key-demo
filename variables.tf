@@ -1,16 +1,3 @@
-variable "vault_address" {
-  description = "Address of the Vault server. Defaults to local dev server."
-  type        = string
-  default     = "http://127.0.0.1:8200"
-}
-
-variable "vault_token" {
-  description = "Vault token used to authenticate Terraform. For dev server this is 'root'."
-  type        = string
-  default     = "root"
-  sensitive   = true
-}
-
 variable "ssh_mount_path" {
   description = "Mount path for the SSH secrets engine."
   type        = string
@@ -45,6 +32,16 @@ variable "demo_policy_name" {
   description = "Name of the Vault policy granting certificate issuance rights."
   type        = string
   default     = "ssh-cert-issuer"
+}
+
+variable "enable_audit_device" {
+  description = <<-EOT
+    Whether to enable a file audit device on Vault. HCP Vault rejects audit-device
+    creation via the API (audit is managed centrally), so this must stay false for
+    HCP Vault runs. Set true only when pointing at a self-managed Vault you control.
+  EOT
+  type        = bool
+  default     = false
 }
 
 # ---------------------------------------------------------------------------

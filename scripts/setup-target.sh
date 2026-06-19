@@ -18,8 +18,9 @@
 
 set -euo pipefail
 
-VAULT_ADDR="${VAULT_ADDR:-http://127.0.0.1:8200}"
-VAULT_TOKEN="${VAULT_TOKEN:-root}"
+export VAULT_ADDR="${VAULT_ADDR:-http://127.0.0.1:8200}"
+export VAULT_TOKEN="${VAULT_TOKEN:-root}"
+export VAULT_NAMESPACE="${VAULT_NAMESPACE:-}"
 CONTAINER_NAME="allen-control-demo-device"
 DEMO_USER="demo-tech"
 SSH_PORT="2222"

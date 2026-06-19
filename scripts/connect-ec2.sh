@@ -13,8 +13,12 @@
 
 set -euo pipefail
 
-VAULT_ADDR="${VAULT_ADDR:-http://127.0.0.1:8200}"
-VAULT_TOKEN="${VAULT_TOKEN:-root}"
+# Vault connection — defaults work for a local dev server.
+# For HCP Vault, export VAULT_ADDR, VAULT_TOKEN, VAULT_NAMESPACE before running.
+# The vault CLI picks up VAULT_NAMESPACE automatically; we just need it exported.
+export VAULT_ADDR="${VAULT_ADDR:-http://127.0.0.1:8200}"
+export VAULT_TOKEN="${VAULT_TOKEN:-root}"
+export VAULT_NAMESPACE="${VAULT_NAMESPACE:-}"
 CERT_DIR="/tmp/vault-ssh-demo"
 KEY_FILE="${CERT_DIR}/technician_key"
 CERT_FILE="${CERT_DIR}/technician_key-cert.pub"
